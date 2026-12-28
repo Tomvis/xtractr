@@ -153,7 +153,7 @@ func copyCueSheetToOutput(xFile *XFile, cueDest string, files []string) ([]strin
 }
 
 // parseCueSheetFile parses a CUE sheet from a file path and returns the sheet plus raw timestamps.
-// It supports UTF-8, UTF-8 with BOM, and UTF-16 (LE/BE with BOM) encoded CUE files.
+// It supports UTF-8, UTF-8 with BOM, UTF-16 (LE/BE with BOM), and legacy code page encoded CUE files.
 // TL;dr Some CUE sheets really suck.
 //
 //nolint:cyclop // tell me about it.
@@ -210,17 +210,27 @@ func parseCueSheetFile(path string) (*CueSheet, []cueTimestamp, error) {
 	return parseCueSheet(reader)
 }
 
-// decodeLegacyCue converts a non-UTF-8 CUE sheet (cp1251, Shift-JIS, ...) to
-// UTF-8 with chardet's highest-ranked charset that decodes it. A whole sheet is
-// enough text for chardet's own ranking; the zip scoring is tuned for short
-// file names. Data no candidate decodes is returned unchanged.
+// How far to trust a decoded CUE sheet, best first.
+const (
+	cueDecodeClean    = iota
+	cueDecodeWeakCJK  // too few characters for chardet to tell the CJK charsets apart.
+	cueDecodeMojibake // reads like another script decoded as Latin.
+	cueDecodeLossy    // has bytes the charset does not define.
+	cueDecodeNone
+)
+
+// decodeLegacyCue converts a CUE sheet in a legacy charset (windows-1251,
+// Shift-JIS, ...) to UTF-8. chardet ranks the charsets; the first one with the
+// best decode wins. A whole sheet is enough text for that ranking, unlike the
+// short file names the zip scoring is tuned for. Data that no charset decodes is
+// returned unchanged.
 func decodeLegacyCue(data []byte) []byte {
 	results, err := chardet.NewTextDetector().DetectAll(data)
 	if err != nil {
 		return data
 	}
 
-	var fallback []byte
+	best, bestRank := data, cueDecodeNone
 
 	for _, result := range results {
 		enc := charsetToEncoding(result.Charset)
@@ -229,24 +239,32 @@ func decodeLegacyCue(data []byte) []byte {
 		}
 
 		decoded, err := enc.NewDecoder().Bytes(data)
-		if err != nil || !utf8.Valid(decoded) {
+		if err != nil {
 			continue
 		}
 
-		if !looksLikeLatinMojibake(decoded) {
-			return decoded
-		}
-
-		if fallback == nil {
-			fallback = decoded
+		if rank := rankCueDecode(decoded, result); rank < bestRank {
+			best, bestRank = decoded, rank
 		}
 	}
 
-	if fallback != nil {
-		return fallback
-	}
+	return best
+}
 
-	return data
+func rankCueDecode(decoded []byte, result chardet.Result) int {
+	// chardet gives every CJK charset this confidence when it saw too little text.
+	const weakCJK = 10
+
+	switch {
+	case bytes.ContainsRune(decoded, utf8.RuneError):
+		return cueDecodeLossy
+	case looksLikeLatinMojibake(decoded):
+		return cueDecodeMojibake
+	case result.Confidence <= weakCJK && encodingPreference(result.Charset) > 0:
+		return cueDecodeWeakCJK
+	default:
+		return cueDecodeClean
+	}
 }
 
 // looksLikeLatinMojibake reports whether most words that carry non-ASCII
@@ -283,34 +301,6 @@ func looksLikeLatinMojibake(text []byte) bool {
 	}
 
 	return words > 0 && bad*2 > words
-}
-
-// cueHasImage reports whether the CUE sheet at path describes one FLAC or APE
-// image present beside it. Per-track rips (a FILE per track), sheets whose audio
-// is missing, and images ExtractCUE cannot split (WavPack, M4A, ...) have
-// nothing to extract, so Find does not list them as archives.
-func cueHasImage(path string) bool {
-	cue, _, err := parseCueSheetFile(path)
-	if err != nil || (cue.fileCount > 1 && cue.fileCount >= len(cue.Tracks)) {
-		return false
-	}
-
-	audioPath, err := resolveCueAudioPath(filepath.Dir(path), cue.File, path)
-	if err != nil {
-		return false
-	}
-
-	switch strings.ToLower(filepath.Ext(audioPath)) {
-	case ".flac", ".ape":
-		return true
-	default:
-		return false
-	}
-}
-
-// isCueSheetName reports whether a lowercase file name is a CUE sheet.
-func isCueSheetName(lowerName string) bool {
-	return strings.HasSuffix(lowerName, ".cue") || strings.HasSuffix(lowerName, ".cue.txt")
 }
 
 // decodeUTF16 decodes a UTF-16 encoded byte slice to UTF-8.
@@ -499,6 +489,36 @@ func cueBaseName(path string) string {
 	}
 
 	return strings.TrimSuffix(base, filepath.Ext(base))
+}
+
+// cueSplittable reports whether ExtractCUE has something to split for the CUE
+// sheet at path. It is false for a sheet with one FILE per track (the rip is
+// already split), a sheet whose audio is not beside it, and an image that is
+// not FLAC or APE. A sheet that cannot be read or parsed, or that points outside
+// its folder, stays listed so the extract reports why.
+func cueSplittable(path string) bool {
+	cue, _, err := parseCueSheetFile(path)
+	if err != nil {
+		return true
+	}
+
+	if cue.fileCount > 1 && cue.fileCount >= len(cue.Tracks) {
+		return false
+	}
+
+	audioPath, err := resolveCueAudioPath(filepath.Dir(path), cue.File, path)
+	if err != nil {
+		return !errors.Is(err, ErrAudioNotFound)
+	}
+
+	ext := strings.ToLower(filepath.Ext(audioPath))
+
+	return ext == ".flac" || ext == ".ape"
+}
+
+// isCueSheetName reports whether a lowercase file name is a CUE sheet.
+func isCueSheetName(lowerName string) bool {
+	return strings.HasSuffix(lowerName, ".cue") || strings.HasSuffix(lowerName, ".cue.txt")
 }
 
 // splitCueLine splits a CUE line into its command and arguments.

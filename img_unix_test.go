@@ -52,3 +52,12 @@ func findBeforeTimeout(t *testing.T, filter *xtractr.Filter) xtractr.ArchiveList
 
 	return nil
 }
+
+func TestFindCueSkipsNamedPipe(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "album.cue"), 0o600))
+
+	assert.Empty(t, findBeforeTimeout(t, &xtractr.Filter{Path: dir}))
+}

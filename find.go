@@ -72,7 +72,8 @@ func (e Exclude) Has(test string) bool {
 // so if the rar archive does not have "part" followed by a number in the name, then it will be
 // considered an independent archive. Some packagers seem to use different naming schemes,
 // so this may need to be updated as time progresses. A file named .img is listed only
-// when it has an ISO 9660 or UDF signature; other extensions are matched by name.
+// when it has an ISO 9660 or UDF signature, and a CUE sheet found in a folder only when
+// it has a FLAC or APE image to split; other extensions are matched by name.
 // Use the input to Filter to adjust the output.
 func FindCompressedFiles(filter Filter) ArchiveList { //nolint:gocritic // public API; Filter is a value.
 	return findCompressedFiles(filter.Path, &filter, 0)
@@ -223,8 +224,12 @@ func getCompressedFiles(path string, filter *Filter, fileList []os.FileInfo, dep
 		case strings.HasSuffix(lowerName, ".r00") && !CheckR00ForRarFile(fileList, lowerName):
 			// Accept .r00 as the first archive file if no .rar files are present in the path.
 			addArchive(files, path, file, filter)
-		case isCueSheetName(lowerName) && !cueHasImage(filepath.Join(path, file.Name())):
-			continue // already split, or the image is missing: nothing to extract.
+		case isCueSheetName(lowerName):
+			// A CUE sheet is only an archive when there is an image to split.
+			// Read a regular file only: opening a named pipe here blocks the search.
+			if imgRegular(filter, path, file) && cueSplittable(filepath.Join(path, file.Name())) {
+				addArchive(files, path, file, filter)
+			}
 		case strings.HasSuffix(lowerName, ".img"):
 			// .img is a disc only when the signature says so. The generic suffix
 			// case below would list every .img. ExtractFile still tries every .img.
@@ -336,7 +341,7 @@ func searchablePath(path string, info os.FileInfo) bool {
 	return info.IsDir() || info.Mode().IsRegular()
 }
 
-// imgRegular reports whether an .img candidate is a regular file.
+// imgRegular reports whether an .img or CUE candidate is a regular file.
 // A symlink counts only when the filter allows it and the target is regular.
 func imgRegular(filter *Filter, dir string, info os.FileInfo) bool {
 	if info == nil {

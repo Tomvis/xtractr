@@ -33,6 +33,8 @@ type CueSheet struct {
 	FileType string
 	// Tracks contains the list of tracks in order.
 	Tracks []CueTrack
+	// fileCount is how many FILE lines the sheet has; File holds only the last.
+	fileCount int
 }
 
 // CueTrack represents a single track in a CUE sheet.
@@ -268,6 +270,7 @@ func parseCueSheet(reader io.Reader) (*CueSheet, []cueTimestamp, error) { //noli
 			fileName, fileType := parseCueFileCmd(args)
 			cue.File = fileName
 			cue.FileType = fileType
+			cue.fileCount++
 		case "TRACK":
 			if currentTrack != nil {
 				cue.Tracks = append(cue.Tracks, *currentTrack)
@@ -391,6 +394,36 @@ func cueBaseName(path string) string {
 	}
 
 	return strings.TrimSuffix(base, filepath.Ext(base))
+}
+
+// cueSplittable reports whether ExtractCUE has something to split for the CUE
+// sheet at path. It is false for a sheet with one FILE per track (the rip is
+// already split), a sheet whose audio is not beside it, and an image that is
+// not FLAC or APE. A sheet that cannot be read or parsed, or that points outside
+// its folder, stays listed so the extract reports why.
+func cueSplittable(path string) bool {
+	cue, _, err := parseCueSheetFile(path)
+	if err != nil {
+		return true
+	}
+
+	if cue.fileCount > 1 && cue.fileCount >= len(cue.Tracks) {
+		return false
+	}
+
+	audioPath, err := resolveCueAudioPath(filepath.Dir(path), cue.File, path)
+	if err != nil {
+		return !errors.Is(err, ErrAudioNotFound)
+	}
+
+	ext := strings.ToLower(filepath.Ext(audioPath))
+
+	return ext == ".flac" || ext == ".ape"
+}
+
+// isCueSheetName reports whether a lowercase file name is a CUE sheet.
+func isCueSheetName(lowerName string) bool {
+	return strings.HasSuffix(lowerName, ".cue") || strings.HasSuffix(lowerName, ".cue.txt")
 }
 
 // splitCueLine splits a CUE line into its command and arguments.

@@ -14,8 +14,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/saintfish/chardet"
 )
 
 // ErrUTF16LengthInvalid is returned when the length of a UTF-16 encoded byte slice is not even.
@@ -153,7 +156,7 @@ func copyCueSheetToOutput(xFile *XFile, cueDest string, files []string) ([]strin
 }
 
 // parseCueSheetFile parses a CUE sheet from a file path and returns the sheet plus raw timestamps.
-// It supports UTF-8, UTF-8 with BOM, and UTF-16 (LE/BE with BOM) encoded CUE files.
+// It supports UTF-8, UTF-8 with BOM, UTF-16 (LE/BE with BOM), and legacy code page encoded CUE files.
 // TL;dr Some CUE sheets really suck.
 //
 //nolint:cyclop // tell me about it.
@@ -200,10 +203,107 @@ func parseCueSheetFile(path string) (*CueSheet, []cueTimestamp, error) {
 			data = data[3:]
 		}
 
+		if !utf8.Valid(data) {
+			data = decodeLegacyCue(data)
+		}
+
 		reader = bytes.NewReader(data)
 	}
 
 	return parseCueSheet(reader)
+}
+
+// How far to trust a decoded CUE sheet, best first.
+const (
+	cueDecodeClean    = iota
+	cueDecodeWeakCJK  // too few characters for chardet to tell the CJK charsets apart.
+	cueDecodeMojibake // reads like another script decoded as Latin.
+	cueDecodeLossy    // has bytes the charset does not define.
+	cueDecodeNone
+)
+
+// decodeLegacyCue converts a CUE sheet in a legacy charset (windows-1251,
+// Shift-JIS, ...) to UTF-8. chardet ranks the charsets; the first one with the
+// best decode wins. A whole sheet is enough text for that ranking, unlike the
+// short file names the zip scoring is tuned for. Data that no charset decodes is
+// returned unchanged.
+func decodeLegacyCue(data []byte) []byte {
+	results, err := chardet.NewTextDetector().DetectAll(data)
+	if err != nil {
+		return data
+	}
+
+	best, bestRank := data, cueDecodeNone
+
+	for _, result := range results {
+		enc := charsetToEncoding(result.Charset)
+		if enc == nil {
+			continue
+		}
+
+		decoded, err := enc.NewDecoder().Bytes(data)
+		if err != nil {
+			continue
+		}
+
+		if rank := rankCueDecode(decoded, result); rank < bestRank {
+			best, bestRank = decoded, rank
+		}
+	}
+
+	return best
+}
+
+func rankCueDecode(decoded []byte, result chardet.Result) int {
+	// chardet gives every CJK charset this confidence when it saw too little text.
+	const weakCJK = 10
+
+	switch {
+	case bytes.ContainsRune(decoded, utf8.RuneError):
+		return cueDecodeLossy
+	case looksLikeLatinMojibake(decoded):
+		return cueDecodeMojibake
+	case result.Confidence <= weakCJK && encodingPreference(result.Charset) > 0:
+		return cueDecodeWeakCJK
+	default:
+		return cueDecodeClean
+	}
+}
+
+// looksLikeLatinMojibake reports whether most words that carry non-ASCII
+// letters are Latin and made almost only of accented letters. Real Latin text
+// mixes accents into ASCII words ("Café"); a Cyrillic or Greek sheet read as a
+// Latin code page turns every word into accents ("Ïåñíÿ"). chardet's ranking
+// alone can put ISO-8859-1 above windows-1251 for such sheets.
+func looksLikeLatinMojibake(text []byte) bool {
+	var words, bad int
+
+	for _, word := range strings.FieldsFunc(string(text), func(r rune) bool { return !unicode.IsLetter(r) }) {
+		var letters, accented int
+
+		latin := true
+
+		for _, r := range word {
+			letters++
+
+			if r > unicode.MaxASCII {
+				accented++
+				latin = latin && unicode.Is(unicode.Latin, r)
+			}
+		}
+
+		if accented == 0 {
+			continue
+		}
+
+		words++
+
+		if latin && accented*2 > letters {
+			bad++
+		}
+	}
+
+	return words > 0 && bad*2 > words
 }
 
 // decodeUTF16 decodes a UTF-16 encoded byte slice to UTF-8.
